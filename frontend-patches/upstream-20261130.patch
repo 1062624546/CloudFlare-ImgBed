@@ -1,0 +1,504 @@
+diff --git a/src/components/config/SysCogUpload.vue b/src/components/config/SysCogUpload.vue
+index 9c57134..b59313b 100644
+--- a/src/components/config/SysCogUpload.vue
++++ b/src/components/config/SysCogUpload.vue
+@@ -143,6 +143,14 @@
+             </div>
+         </div>
+ 
++        <div v-if="savedTelegramMaxFileMiB !== null" class="channel-section">
++            <el-form label-position="top">
++                <el-form-item :label="$t('sysUpload.telegramMaxFileSize')">
++                    <el-input-number v-model="telegramMaxFileMiB" :min="0" :max="8589934591" :precision="0" />
++                    <span class="field-hint">{{ $t('sysUpload.telegramMaxFileSizeHint') }}</span>
++                </el-form-item>
++            </el-form>
++        </div>
+         <FileFormatSettings ref="fileFormatSettings" @state-change="uploadRuleStates.fileFormat = $event" />
+         <FileExpirySettings ref="fileExpirySettings" embedded @state-change="uploadRuleStates.fileExpiry = $event" />
+         <FloatingSaveButton :show="uploadRulesReady" :loading="savingUploadRules" :dirty="uploadRulesDirty" @click="saveUploadRules" />
+@@ -453,6 +461,12 @@
+                     <el-form-item :label="$t('sysUpload.proxyDomain')">
+                         <el-input v-model="editChannel.proxyUrl" :placeholder="$t('sysUpload.proxyDomainPlaceholder')"/>
+                     </el-form-item>
++                    <el-form-item :label="$t('sysUpload.forwardSync.label')">
++                        <el-switch :model-value="forwardSync.enabled" :loading="forwardBusy"
++                            :disabled="forwardBusy || forwardSync.conflict || forwardCredentialsChanged"
++                            @change="updateForwardSync"/>
++                        <div class="field-hint">{{ $t('sysUpload.forwardSync.' + forwardSyncStatus) }}</div>
++                    </el-form-item>
+                 </template>
+                 <template v-else-if="currentChannelType === 'cfr2'">
+                     <el-form-item :label="$t('sysUpload.publicUrl')">
+@@ -632,6 +646,8 @@ components: {
+ },
+ data() {
+     return {
++    telegramMaxFileMiB: 0,
++    savedTelegramMaxFileMiB: null,
+     uploadRuleStates: { fileFormat: {}, fileExpiry: {} },
+     savingUploadRules: false,
+     // 渠道类型筛选
+@@ -673,6 +689,9 @@ data() {
+     currentChannelIndex: -1,
+     currentChannel: null,
+     editChannel: {},
++    forwardSync: {},
++    forwardBusy: false,
++    forwardRequestId: 0,
+ 
+     // 新增渠道表单
+     newChannel: {
+@@ -718,8 +737,22 @@ data() {
+     };
+ },
+ computed: {
+-    uploadRulesReady() { return Object.values(this.uploadRuleStates).some(state => state.available && !state.loading); },
+-    uploadRulesDirty() { return Object.values(this.uploadRuleStates).some(state => state.dirty); },
++    forwardCredentialsChanged() {
++        if (this.currentChannelType !== 'telegram') return false;
++        const saved = this.telegramSettings.channels[this.currentChannelIndex];
++        return !saved || ['botToken', 'chatId', 'proxyUrl', 'enabled'].some(key => saved[key] !== this.editChannel[key]);
++    },
++    forwardSyncStatus() {
++        if (this.forwardCredentialsChanged) return 'saveFirst';
++        if (this.forwardBusy) return 'checking';
++        if (this.forwardSync.error) return this.forwardSync.error;
++        if (this.forwardSync.conflict) return 'webhookConflict';
++        if (this.forwardSync.deliveryError) return 'deliveryError';
++        return this.forwardSync.enabled ? 'enabled' : 'disabled';
++    },
++
++    uploadRulesReady() { return this.savedTelegramMaxFileMiB !== null || Object.values(this.uploadRuleStates).some(state => state.available && !state.loading); },
++    uploadRulesDirty() { return this.savedTelegramMaxFileMiB !== null && this.telegramMaxFileMiB !== this.savedTelegramMaxFileMiB || Object.values(this.uploadRuleStates).some(state => state.dirty); },
+     // 筛选下拉框选项
+     filterOptions() {
+         return [
+@@ -791,7 +824,19 @@ methods: {
+                     saved = true;
+                 }
+             }
++            if (this.savedTelegramMaxFileMiB !== null && this.telegramMaxFileMiB !== this.savedTelegramMaxFileMiB) {
++                const response = await fetchWithAuth('/api/manage/sysConfig/upload', {
++                    method: 'PATCH',
++                    headers: { 'Content-Type': 'application/json' },
++                    body: JSON.stringify({ telegramMaxFileMiB: this.telegramMaxFileMiB })
++                });
++                if (!response.ok) throw new Error('Unable to save Telegram upload limit');
++                this.savedTelegramMaxFileMiB = (await response.json()).telegramMaxFileMiB;
++                saved = true;
++            }
+             if (saved) this.$message.success(this.$t('sysOthers.settingsSaved'));
++        } catch {
++            this.$message.error(this.$t('sysUpload.telegramMaxFileSizeSaveError'));
+         } finally {
+             this.savingUploadRules = false;
+         }
+@@ -898,6 +943,40 @@ methods: {
+             this.editChannel.quota = { enabled: false, limitGB: 10, threshold: 95 };
+         }
+         this.showEditDialog = true;
++        this.forwardSync = {};
++        if (type === 'telegram') this.requestForwardSync();
++    },
++    async requestForwardSync(enabled) {
++        const requestId = ++this.forwardRequestId;
++        this.forwardBusy = true;
++        const url = '/api/manage/telegram/forward?channel=' + encodeURIComponent(this.editChannel.name);
++        try {
++            const options = enabled === undefined ? {} : {
++                method: 'POST',
++                headers: { 'Content-Type': 'application/json' },
++                body: JSON.stringify({ enabled })
++            };
++            const response = await fetchWithAuth(url, options);
++            const data = await response.json();
++            if (requestId !== this.forwardRequestId) return;
++            if (response.ok) {
++                this.forwardSync = data;
++            } else {
++                this.forwardSync = {
++                    ...this.forwardSync,
++                    conflict: data.error === 'webhookConflict',
++                    error: ['invalidChannel', 'webhookConflict', 'telegramUnavailable'].includes(data.error)
++                        ? data.error : 'updateFailed'
++                };
++            }
++        } catch {
++            if (requestId === this.forwardRequestId) this.forwardSync = { ...this.forwardSync, error: 'updateFailed' };
++        } finally {
++            if (requestId === this.forwardRequestId) this.forwardBusy = false;
++        }
++    },
++    updateForwardSync(enabled) {
++        return this.requestForwardSync(enabled);
+     },
+     // 从详情页打开编辑
+     openEditFromDetail() {
+@@ -925,6 +1004,8 @@ methods: {
+     // 重置编辑弹窗数据
+     resetEditData() {
+         this.editChannel = {};
++        this.forwardRequestId++;
++        this.forwardBusy = false;
+     },
+     // 渠道类型变更时重置表单
+     onChannelTypeChange() {
+@@ -1250,6 +1331,7 @@ mounted() {
+     .then((response) => response.json())
+     .then((data) => {
+         this.telegramSettings = data.telegram;
++        this.telegramMaxFileMiB = this.savedTelegramMaxFileMiB = data.telegramMaxFileMiB ?? 0;
+         // 确保 R2 渠道有 quota 默认值
+         if (data.cfr2 && data.cfr2.channels) {
+             data.cfr2.channels = data.cfr2.channels.map(channel => ({
+diff --git a/src/components/upload/UploadFileItem.vue b/src/components/upload/UploadFileItem.vue
+index ad7c048..572709e 100644
+--- a/src/components/upload/UploadFileItem.vue
++++ b/src/components/upload/UploadFileItem.vue
+@@ -5,10 +5,8 @@
+             <video
+                 v-if="isVideo(file)"
+                 :src="file.url"
+-                autoplay
+-                muted
++                preload="none"
+                 playsinline
+-                loop
+             >
+                 Your browser does not support the video tag.
+             </video>
+@@ -69,7 +67,8 @@
+                 </div>
+             </div>
+             <div class="upload-list-item-progress" v-else>
+-                <el-progress :percentage="file.progreess" :status="file.status" :show-text="false"/>
++                <el-progress :percentage="file.progreess" :status="file.status === 'exception' ? 'exception' : undefined" :show-text="false"/>
++                <span class="upload-progress-percent">{{ file.progreess }}%</span>
+             </div>
+         </div>
+         <div class="upload-list-item-action">
+@@ -360,6 +359,9 @@ html.dark .upload-file-badge-compressed {
+ 
+ /* Progress Bar */
+ .upload-list-item-progress {
++    display: flex;
++    align-items: center;
++    gap: 8px;
+     margin-top: 8px;
+     width: 100%;
+     box-sizing: border-box;
+@@ -370,6 +372,15 @@ html.dark .upload-file-badge-compressed {
+ }
+ .upload-list-item-progress :deep(.el-progress) {
+     --el-color-primary: var(--primary-color);
++    flex: 1;
++    min-width: 0;
++}
++.upload-progress-percent {
++    flex: none;
++    min-width: 4ch;
++    text-align: right;
++    font-size: 12px;
++    font-variant-numeric: tabular-nums;
+ }
+ .upload-list-item-progress :deep(.el-progress-bar) {
+     padding-right: 0;
+diff --git a/src/components/upload/UploadForm.vue b/src/components/upload/UploadForm.vue
+index 3fa96ba..1af41bb 100644
+--- a/src/components/upload/UploadForm.vue
++++ b/src/components/upload/UploadForm.vue
+@@ -135,6 +135,14 @@
+                         </el-text>
+                         <div class="upload-list-dashboard-action">
+                             <div class="modern-action-group">
++                                <el-dropdown v-if="uploadChannel === 'telegram'" trigger="click" @command="telegramConcurrency = $event">
++                                    <el-button size="small">{{ $t('uploadForm.telegramConcurrency', { count: telegramConcurrency }) }}</el-button>
++                                    <template #dropdown>
++                                        <el-dropdown-menu>
++                                            <el-dropdown-item v-for="count in 6" :key="count" :command="count" :disabled="count === telegramConcurrency">{{ count }}</el-dropdown-item>
++                                        </el-dropdown-menu>
++                                    </template>
++                                </el-dropdown>
+                                 <el-tooltip :disabled="disableTooltip" :content="$t('upload.copyAll')" placement="top" :show-after="1000">
+                                     <el-dropdown trigger="hover" @command="copyAll">
+                                         <button
+@@ -213,6 +221,7 @@ import * as imageConversion from 'image-conversion'
+ import { mapGetters } from 'vuex'
+ import { buildFileUrls, updateFileListUrls, getUrlByFormat } from '@/utils/upload/urlBuilder'
+ import { isUploadFormatError } from '@/utils/upload/fileFormat'
++import { uploadResumableTelegramFile } from '@/utils/upload/telegramResume'
+ import { computeSha256 } from '@/utils/upload/sha256'
+ import { expireQuery } from '@/utils/fileExpiry'
+ import { isAnimatedImage } from '@/utils/upload/animatedImage'
+@@ -329,6 +338,7 @@ data() {
+     return {
+         fileList: [],
+         uploading: false,
++        telegramConcurrency: 2,
+         maxUploading: 6,
+         exceptionList: [],
+         listScrolled: false,
+@@ -387,7 +397,7 @@ watch: {
+ },
+ computed: {
+     ...mapGetters([
+-        'storeAutoReUpload'
++        'storeAutoReUpload', 'userConfig'
+     ]),
+     defaultCopyFormat() {
+         return COPY_FORMATS.find(format => format.value === this.selectedUrlForm) || COPY_FORMATS[0]
+@@ -723,6 +733,21 @@ methods: {
+         }
+ 
+         try {
++            if (uploadChannel === 'telegram') {
++                const params = new URLSearchParams({
++                    uploadChannel, uploadNameType, uploadFolder: targetUploadFolder
++                })
++                if (this.channelName) params.set('channelName', this.channelName)
++                const response = await uploadResumableTelegramFile(
++                    '/upload?' + params.toString() + expireQuery(this.expire),
++                    file.file, abortController.signal,
++                    percent => file.onProgress({ percent, file: file.file }),
++                    () => this.telegramConcurrency
++                )
++                file.onSuccess(response, file.file)
++                return
++            }
++
+             // 第一步：初始化分块上传，获取uploadId
+             const initFormData = new FormData()
+             initFormData.append('originalFileName', file.file.name)
+@@ -1075,7 +1100,8 @@ methods: {
+             
+             // 动图保留原文件；静态图片超过阈值时按设置压缩。
+             const needCustomCompress = !preserveAnimation && getFileTypeCategory(processedFile.type) === 'image' && this.customerCompress && processedFile.size / 1024 / 1024 > this.compressBar
+-            const isLtLim = processedFile.size / 1024 / 1024 <= 1024 || this.uploadChannel !== 'telegram'
++            const limit = this.userConfig?.telegramMaxFileMiB ?? 0
++            const isLtLim = !limit || processedFile.size <= limit * 1024 * 1024 || this.uploadChannel !== 'telegram'
+ 
+             const pushFileToQueue = (file, serverCompress) => {
+                 const fileUrl = URL.createObjectURL(file)
+@@ -1104,10 +1130,10 @@ methods: {
+             if (needCustomCompress) {
+                 //尝试压缩图片
+                 imageConversion.compressAccurately(processedFile, 1024 * this.compressQuality).then((res) => {
+-                    //如果压缩后大于1024MB，且上传渠道为telegram，则不上传
+-                    if (res.size / 1024 / 1024 > 1024 && this.uploadChannel === 'telegram') {
+-                        this.$message.error(this.$t('uploadForm.compressedFileTooLarge', { name: processedFile.name }))
+-                        reject(this.$t('uploadForm.fileSizeTooLarge'))
++                    // Telegram 使用后台配置的整文件大小上限。
++                    if (limit && res.size > limit * 1024 * 1024 && this.uploadChannel === 'telegram') {
++                        this.$message.error(this.$t('uploadForm.telegramFileTooLarge', { name: processedFile.name, limit }))
++                        return reject(this.$t('uploadForm.fileSizeTooLarge'))
+                     }
+                     this.uploading = true
+                     //将res包装成新的file
+@@ -1130,7 +1156,7 @@ methods: {
+                 const needServerCompress = !preserveAnimation && this.uploadChannel === 'telegram' && this.serverCompress && (getFileTypeCategory(processedFile.type) === 'image' ? processedFile.size / 1024 / 1024 < 10 : true)
+                 pushFileToQueue(processedFile, needServerCompress)
+             } else {
+-                this.$message.error(this.$t('uploadForm.fileTooLarge', { name: processedFile.name }))
++                this.$message.error(this.$t('uploadForm.telegramFileTooLarge', { name: processedFile.name, limit }))
+                 reject(this.$t('uploadForm.fileSizeTooLarge'))
+             }
+         })
+diff --git a/src/locales/en.json b/src/locales/en.json
+index d38842a..34285bf 100644
+--- a/src/locales/en.json
++++ b/src/locales/en.json
+@@ -80,6 +80,8 @@
+     "uploadSuccess": "{name} uploaded successfully",
+     "uploadFailed": "{name} upload failed",
+     "compressFailedCannotUpload": "{name} compression failed, cannot upload!",
++    "telegramConcurrency": "Concurrent uploads {count}",
++    "telegramFileTooLarge": "{name} exceeds the Telegram limit of {limit} MiB.",
+     "fileTooLarge": "{name} file too large, cannot upload!",
+     "compressedFileTooLarge": "{name} still too large after compression, cannot upload!",
+     "copySuccess": "Copied successfully",
+@@ -579,6 +581,22 @@
+     "dupScanTimedOut": " (stopped early after exceeding the time budget)"
+   },
+   "sysUpload": {
++    "telegramMaxFileSize": "Telegram file size limit (MiB)",
++    "telegramMaxFileSizeHint": "Set to 0 for no whole-file limit.",
++    "telegramMaxFileSizeSaveError": "Unable to save Telegram upload limit.",
++
++    "forwardSync": {
++      "label": "Sync forwarded group media",
++      "checking": "Checking Telegram webhook…",
++      "enabled": "Enabled. Newly forwarded media appears in telegram-forwards.",
++      "disabled": "Turn on to register the Telegram webhook.",
++      "saveFirst": "Save your channel changes, then reopen this dialog.",
++      "webhookConflict": "This bot already has another webhook. Disconnect it in the original service first.",
++      "invalidChannel": "Use an enabled channel with a group Chat ID and open the site over HTTPS.",
++      "telegramUnavailable": "Telegram is unavailable. Check the bot token and proxy settings, then retry.",
++      "updateFailed": "Update failed. Reopen this dialog to check the status.",
++      "deliveryError": "Registered, but Telegram reported a delivery error."
++    },
+     "title": "Upload Channel Management",
+     "titleTooltip": "Manage all upload channel configurations. Click a card to view details or edit",
+     "filterPlaceholder": "Filter channel type",
+diff --git a/src/locales/zh-CN.json b/src/locales/zh-CN.json
+index 0897656..1c142b0 100644
+--- a/src/locales/zh-CN.json
++++ b/src/locales/zh-CN.json
+@@ -81,6 +81,8 @@
+     "uploadSuccess": "{name}上传成功",
+     "uploadFailed": "{name}上传失败",
+     "compressFailedCannotUpload": "{name}压缩失败，无法上传!",
++    "telegramConcurrency": "并发上传 {count}",
++    "telegramFileTooLarge": "{name} 超过 Telegram 单文件上限 {limit} MiB。",
+     "fileTooLarge": "{name}文件过大，无法上传!",
+     "compressedFileTooLarge": "{name}压缩后文件过大，无法上传!",
+     "copySuccess": "复制成功",
+@@ -585,6 +587,22 @@
+   }
+ ,
+   "sysUpload": {
++    "telegramMaxFileSize": "Telegram 单文件上传上限（MiB）",
++    "telegramMaxFileSizeHint": "设为 0 时不限制整文件大小。",
++    "telegramMaxFileSizeSaveError": "保存 Telegram 上传上限失败。",
++
++    "forwardSync": {
++      "label": "启用群转发同步",
++      "checking": "正在检查 Telegram 回调…",
++      "enabled": "已启用。新转发的图片和视频会出现在 telegram-forwards 目录。",
++      "disabled": "开启后自动注册 Telegram 回调。",
++      "saveFirst": "请先保存渠道修改，再重新打开此窗口。",
++      "webhookConflict": "机器人已绑定其他 Webhook。请先在原服务解除绑定。",
++      "invalidChannel": "请确认渠道已启用、Chat ID 为群 ID，且图床通过 HTTPS 访问。",
++      "telegramUnavailable": "无法连接 Telegram，请检查机器人 Token 和代理设置后重试。",
++      "updateFailed": "更新失败，请重新打开窗口确认状态。",
++      "deliveryError": "已注册，但 Telegram 报告回调投递失败。"
++    },
+     "title": "上传渠道管理",
+     "titleTooltip": "管理所有上传渠道的配置，点击卡片查看详情或编辑",
+     "filterPlaceholder": "筛选渠道类型",
+diff --git a/src/utils/upload/telegramResume.js b/src/utils/upload/telegramResume.js
+new file mode 100644
+index 0000000..602072f
+--- /dev/null
++++ b/src/utils/upload/telegramResume.js
+@@ -0,0 +1,105 @@
++import axios from '@/utils/axios'
++import { computeSha256 } from './sha256'
++
++const fingerprints = new WeakMap()
++
++function uploadRequest(url, action, signal, data, id, index) {
++    const endpoint = new URL(url, window.location.origin)
++    endpoint.searchParams.set('telegramResume', action)
++    if (id) endpoint.searchParams.set('uploadId', id)
++    if (index !== undefined) endpoint.searchParams.set('index', index)
++    return axios({
++        url: endpoint.pathname + endpoint.search,
++        method: action === 'status' ? 'get' : 'post',
++        data,
++        signal,
++        withAuthCode: true
++    })
++}
++
++async function uploadPart(url, signal, data, id, index) {
++    for (let attempt = 0; ; attempt++) {
++        try {
++            await uploadRequest(url, 'part', signal, data, id, index)
++            return
++        } catch (error) {
++            const status = error.response?.status
++            if (signal.aborted || attempt >= 3 || (status && status < 500 && status !== 429)) throw error
++            const retryAfter = Number(error.response?.headers?.['retry-after']) || 0
++            await new Promise(resolve => setTimeout(resolve, 1000 * Math.max(retryAfter, 2 ** attempt)))
++            signal.throwIfAborted()
++        }
++    }
++}
++
++export async function uploadResumableTelegramFile(url, file, signal, onProgress, getConcurrency = () => 2) {
++    let fingerprint = fingerprints.get(file)
++    if (!fingerprint) {
++        fingerprint = await computeSha256(file)
++        fingerprints.set(file, fingerprint)
++    }
++    signal.throwIfAborted()
++    const key = 'telegramResume:' + JSON.stringify([url, file.name, file.size, file.type, fingerprint])
++    const saved = JSON.parse(localStorage.getItem(key) || 'null')
++    let session
++    let id = saved?.id
++
++    if (id && saved.expiresAt > Date.now()) {
++        try {
++            session = (await uploadRequest(url, 'status', signal, undefined, id)).data
++            if (session.fingerprint !== fingerprint) throw new Error('Upload fingerprint mismatch')
++        } catch (error) {
++            if (error.response?.status !== 410) throw error
++        }
++    }
++
++    if (!session) {
++        const form = new FormData()
++        form.append('originalFileName', file.name)
++        form.append('originalFileType', file.type)
++        form.append('size', String(file.size))
++        form.append('fingerprint', fingerprint)
++        session = (await uploadRequest(url, 'init', signal, form)).data
++        id = session.uploadId
++        localStorage.setItem(key, JSON.stringify({ id, expiresAt: session.expiresAt }))
++    }
++
++    const completed = new Set(session.completed || [])
++    const { chunkSize, totalChunks } = session
++    const sizeOf = index => Math.min(chunkSize, file.size - index * chunkSize)
++    let confirmed = [...completed].reduce((size, index) => size + sizeOf(index), 0)
++    const report = () => onProgress(Math.round(100 * confirmed / file.size))
++    report()
++
++    const pending = Array.from({ length: totalChunks }, (_, index) => index)
++        .filter(index => !completed.has(index))
++    let next = 0
++    let failure
++    const active = new Set()
++    const sendPart = async index => {
++        const start = index * chunkSize
++        try {
++            signal.throwIfAborted()
++            const part = file.slice(start, start + sizeOf(index), 'application/octet-stream')
++            await uploadPart(url, signal, part, id, index)
++            confirmed += sizeOf(index)
++            report()
++        } catch (error) {
++            failure ??= error
++        }
++    }
++
++    while (active.size || (!failure && next < pending.length)) {
++        const concurrency = Math.min(6, Math.max(1, Math.trunc(getConcurrency()) || 2))
++        while (!failure && active.size < concurrency && next < pending.length) {
++            const task = sendPart(pending[next++]).finally(() => active.delete(task))
++            active.add(task)
++        }
++        if (active.size) await Promise.race(active)
++    }
++    if (failure) throw failure
++
++    const response = await uploadRequest(url, 'complete', signal, undefined, id)
++    localStorage.removeItem(key)
++    return response
++}
+diff --git a/test/fileExpiry.test.js b/test/fileExpiry.test.js
+index b49c469..eee7062 100644
+--- a/test/fileExpiry.test.js
++++ b/test/fileExpiry.test.js
+@@ -524,8 +524,8 @@ describe('file expiry', () => {
+             fetchWithAuth.mockImplementation(async () => jsonResponse(channels));
+             mounted = mountTemplate(SysCogUpload, 'src/components/config/SysCogUpload.vue', { t });
+             await flush();
+-            const groups = mounted.findAll('.channel-group');
+-            expect(groups).toHaveLength(6);
++            const groups = mounted.findAll('.channel-group, .channel-section');
++            expect(groups).toHaveLength(7);
+             expect(groups.at(-1).nextElementSibling.dataset.stub).toBe('FileFormatSettings');
+             expect(groups.at(-1).nextElementSibling.nextElementSibling.dataset.stub).toBe('FileExpirySettings');
+         });
