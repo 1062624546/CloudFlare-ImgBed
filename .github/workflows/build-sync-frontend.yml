@@ -1,0 +1,54 @@
+name: Build customized frontend (temporary sync)
+on:
+  push:
+    branches: [upstream-sync-2026-12-13]
+    paths:
+      - 'frontend-patches/upstream-20261231.patch'
+      - '.github/workflows/build-sync-frontend.yml'
+permissions:
+  contents: write
+concurrency:
+  group: sync-custom-frontend
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == '1062624546/CloudFlare-ImgBed' && github.ref == 'refs/heads/upstream-sync-2026-12-13'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/checkout@v6
+        with:
+          repository: MarSeventh/Sanyue-ImgHub
+          ref: 216a48e137d0f74253b692b544acc7a07956b461
+          path: frontend-source
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Apply and validate custom frontend
+        working-directory: frontend-source
+        run: |
+          git apply --check ../frontend-patches/upstream-20261231.patch
+          git apply ../frontend-patches/upstream-20261231.patch
+          npm ci
+          npm test
+          npm run build
+          test -s dist/index.html
+      - name: Replace compiled distribution as one unit
+        run: |
+          rm -rf frontend-dist
+          mv frontend-source/dist frontend-dist
+          git add -f frontend-dist
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git diff --cached --quiet || git commit -m "Build v2.8.3 frontend with fork Telegram customizations"
+      - name: Push only to staging branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          git push origin HEAD:refs/heads/upstream-sync-2026-12-13
