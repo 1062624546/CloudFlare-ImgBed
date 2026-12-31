@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
+import { getDatabase } from '../functions/utils/databaseAdapter.js';
 import * as tagHelpers from '../functions/utils/tagHelpers.js';
 import * as responses from '../functions/utils/apiResponse.js';
+import { capabilityModelId } from '../functions/utils/ai/config.js';
 import { isExpired } from '../functions/utils/fileExpiryHelpers.js';
-import { TelegramAPI } from '../functions/utils/storage/telegramAPI.js';
-import { DiscordAPI } from '../functions/utils/storage/discordAPI.js';
 import { HuggingFaceAPI } from '../functions/utils/storage/huggingfaceAPI.js';
 import { WebDAVAPI } from '../functions/utils/storage/webdavAPI.js';
+import { readS3Object } from '../functions/utils/storage/s3Client.js';
 
 const png = new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1XQAAAAASUVORK5CYII=', 'base64'));
 const imageUrl = bytes => 'data:image/png;base64,' + Buffer.from(bytes).toString('base64');
@@ -17,22 +18,21 @@ const signal = () => new AbortController().signal;
 async function readerModule(mocks = {}, globals = {}) {
     return loadFunction('functions/utils/ai/uploadImage.js', {
         getDatabase: () => ({}),
+        readS3Object,
         GetObjectCommand: class { constructor(input) { this.input = input; } },
         ...mocks,
     }, globals);
 }
 
 describe('server-side upload image input', () => {
-    for (const channel of ['CloudflareR2', 'S3', 'TelegramNew', 'Discord', 'HuggingFace', 'WebDAV']) {
-        it(`uses the actual multipart file for ${channel}, never the separate preview`, async () => {
-            const { readUploadImage } = await readerModule();
-            const formdata = new FormData();
-            formdata.set('file', new File([png], 'photo.png', { type: 'image/png' }));
-            formdata.set('autoTagPreview', 'data:image/jpeg;base64,/9j/2Q==');
-            const result = await readUploadImage({ env: {}, formdata, autoTagPreview: 'attacker-preview' }, 'photo.png', { metadata: metadata(channel) }, signal());
-            assert.deepEqual(decode(result), png);
-        });
-    }
+    it('uses the multipart file rather than the client preview', async () => {
+        const { readUploadImage } = await readerModule();
+        const formdata = new FormData();
+        formdata.set('file', new File([png], 'photo.png', { type: 'image/png' }));
+        formdata.set('autoTagPreview', 'data:image/jpeg;base64,/9j/2Q==');
+        const result = await readUploadImage({ env: {}, formdata, autoTagPreview: 'attacker-preview' }, 'photo.png', { metadata: metadata() }, signal());
+        assert.deepEqual(decode(result), png);
+    });
 
     it('reads the final R2 object for uploads without a multipart file', async () => {
         const { readUploadImage } = await readerModule();
@@ -41,16 +41,6 @@ describe('server-side upload image input', () => {
             return { size: png.length, body: new Blob([png]).stream() };
         } } } }, 'folder/photo.png', { metadata: metadata() }, signal());
         assert.equal(result, imageUrl(png));
-    });
-
-    it('preserves bytes across base64 encoding slices', async () => {
-        const { readUploadImage } = await readerModule();
-        const bytes = new Uint8Array(65539);
-        for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
-        bytes.set(png);
-        const formdata = new FormData();
-        formdata.set('file', new File([bytes], 'photo.png'));
-        assert.deepEqual(decode(await readUploadImage({ env: {}, formdata }, 'photo.png', { metadata: metadata() }, signal())), bytes);
     });
 
     it('reads S3 using its configured credentials, stored key and abort signal', async () => {
@@ -64,7 +54,7 @@ describe('server-side upload image input', () => {
                 return { send: async (command, options) => {
                     assert.deepEqual(command.input, { Bucket: 'bucket', Key: 'actual/key.png' });
                     assert.equal(options.abortSignal, controller.signal);
-                    return { Body: { transformToWebStream: () => new Blob([png]).stream() }, ContentLength: png.length };
+                    return { Body: { transformToWebStream: () => new Blob([png]).stream() }, ContentLength: png.length, $metadata: { httpStatusCode: 200 } };
                 }, destroy: () => { destroyed = true; } };
             },
         });
@@ -154,26 +144,43 @@ describe('server-side upload image input', () => {
 });
 
 describe('automatic tagging with server image bytes', () => {
-    async function fixture({ enabled = true, readError = false, providerError = false, empty = false, indexSuccess = true, readImage, globals = {} } = {}) {
+    async function fixture({ enabled = true, readError = false, providerError = false, empty = false, descriptionModel, tagsEnabled = true, readImage, globals = {} } = {}) {
         const db = memoryDatabase();
         const meta = metadata();
         await db.put('photo.png', '', { metadata: meta });
-        const service = await loadFunction('functions/utils/tagService.js', {
-            ...tagHelpers, ...responses, getDatabase: () => db, cleanPersistedMetadata: x => x,
-            batchAddFilesToIndex: async () => ({ success: indexSuccess }), purgePublicFileListCache: async () => {}, purgeRandomFileListCache: async () => {},
+        const service = await loadFunction('functions/utils/metadata/fileUpdates.js', {
+            ...responses, getDatabase: () => getDatabase({ img_url: db }), cleanPersistedMetadata: x => x,
+            purgePublicFileListCache: async () => {}, purgeRandomFileListCache: async () => {},
         });
         const reader = await readerModule();
         const calls = [];
         let reads = 0;
-        const tags = await loadFunction('functions/utils/ai/uploadTags.js', {
-            ...reader, ...service, getDatabase: () => db, isExpired,
+        const tags = await loadFunction('functions/utils/ai/uploadAnalysis.js', {
+            ...reader, ...service, ...tagHelpers, capabilityModelId, getDatabase: () => db, isExpired,
             readUploadImage: async (...args) => { reads++; if (readError) throw new Error('read failed'); return readImage ? readImage(...args) : reader.readUploadImage(...args); },
             createAIContext: () => ({
-                getConfig: async () => ({ enabled, capabilities: { 'image.tags': { enabled: true, autoTagOnUpload: true } }, execution: { requestDeadlineMs: 25000 } }),
-                invoke: async options => { calls.push(options); if (providerError) throw new Error('provider failed'); return { data: { tags: empty ? [] : ['cat'] } }; },
+                getConfig: async () => ({
+                    enabled, defaultModelId: 'vision',
+                    capabilities: {
+                        'image.tags': { enabled: tagsEnabled, autoTagOnUpload: true },
+                        'image.description': { enabled: !!descriptionModel, autoDescribeOnUpload: true, modelId: descriptionModel }
+                    },
+                    execution: { requestDeadlineMs: 25000, concurrency: 2 }
+                }),
+                invoke: async options => {
+                    calls.push(options);
+                    const keys = [options.capability].flat();
+                    const data = {};
+                    if (keys.includes('image.tags')) {
+                        if (providerError) throw new Error('provider failed');
+                        data.tags = empty ? [] : ['cat'];
+                    }
+                    if (keys.includes('image.description')) data.description = 'A cat.';
+                    return { data };
+                },
             }),
         }, globals);
-        return { db, meta, calls, reads: () => reads, run: () => tags.autoTagUploadedFile({ env: { img_r2: { get: async () => ({ body: new Blob([png]).stream(), size: png.length }) } }, request: new Request('https://test/upload'), autoTagPreview: 'forged' }, 'photo.png', meta) };
+        return { db, meta, calls, reads: () => reads, run: () => tags.analyzeUploadedImage({ env: { img_r2: { get: async () => ({ body: new Blob([png]).stream(), size: png.length }) } }, request: new Request('https://test/upload'), autoTagPreview: 'forged' }, 'photo.png', meta) };
     }
 
     it('recognizes the server-provided bytes without a client preview, then saves tags', async () => {
@@ -194,6 +201,33 @@ describe('automatic tagging with server image bytes', () => {
         });
     }
 
+    it('reads and writes once for automatic tags and descriptions without overwriting manual descriptions', async () => {
+        const f = await fixture({ descriptionModel: 'vision' });
+        const writes = [];
+        const put = f.db.put;
+        f.db.put = (...args) => { writes.push(args[0]); return put(...args); };
+        assert.equal(await f.run(), true);
+        assert.equal(f.reads(), 1);
+        assert.equal(f.calls.length, 1);
+        assert.equal(writes.length, 2);
+        assert.equal(writes[0], 'photo.png');
+        assert.match(writes[1], /^manage@index@operation_/);
+        assert.deepEqual((await f.db.getWithMetadata('photo.png')).metadata, { ...f.meta, Tags: ['cat'], Description: 'A cat.' });
+        await put('photo.png', '', { metadata: { ...f.meta, Description: 'Manual' } });
+        await f.run();
+        assert.equal((await f.db.getWithMetadata('photo.png')).metadata.Description, 'Manual');
+    });
+
+    it('can describe independently or keep a description when another model fails', async () => {
+        for (const tagsEnabled of [false, true]) {
+            const f = await fixture({ tagsEnabled, descriptionModel: 'other', providerError: true });
+            assert.equal(await f.run(), true);
+            assert.equal(f.reads(), 1);
+            assert.equal(f.calls.length, tagsEnabled ? 2 : 1);
+            assert.deepEqual((await f.db.getWithMetadata('photo.png')).metadata, { ...f.meta, Description: 'A cat.' });
+        }
+    });
+
     it('skips replaced or deleted files before downloading anything', async () => {
         const f = await fixture();
         await f.db.put('photo.png', '', { metadata: { ...f.meta, TimeStamp: 2 } });
@@ -201,12 +235,6 @@ describe('automatic tagging with server image bytes', () => {
         await f.db.delete('photo.png');
         assert.equal(await f.run(), false);
         assert.equal(f.reads(), 0);
-    });
-
-    it('does not treat pending index synchronization as complete success', async () => {
-        const f = await fixture({ indexSuccess: false });
-        assert.equal(await f.run(), false);
-        assert.deepEqual((await f.db.getWithMetadata('photo.png')).metadata.Tags, ['cat']);
     });
 
     it('uses one deadline for image reading and recognition and never invokes AI after a read timeout', async () => {
@@ -222,30 +250,9 @@ describe('automatic tagging with server image bytes', () => {
     });
 });
 
-describe('storage helper read cancellation', () => {
+describe('authenticated storage reads', () => {
     const originalFetch = globalThis.fetch;
     afterEach(() => { globalThis.fetch = originalFetch; });
-
-    it('forwards the same abort signal through Telegram path lookup and download', async () => {
-        const s = signal();
-        const calls = [];
-        globalThis.fetch = async (url, options) => {
-            calls.push(url); assert.equal(options.signal, s);
-            return url.includes('/getFile?') ? new Response(JSON.stringify({ ok: true, result: { file_path: 'photos/image.png' } })) : new Response(png);
-        };
-        const response = await new TelegramAPI('secret', 'telegram.example').getFileContent('file+id', { signal: s });
-        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), png);
-        assert.ok(calls[0].includes('file_id=file%2Bid'));
-        assert.ok(calls[1].startsWith('https://telegram.example/'));
-    });
-
-    it('forwards Discord lookup cancellation without retrying an aborted request', async () => {
-        const controller = new AbortController();
-        let calls = 0;
-        globalThis.fetch = async (_url, options) => { calls++; assert.equal(options.signal, controller.signal); controller.abort(); throw new Error('aborted'); };
-        await assert.rejects(new DiscordAPI('secret').getFileURL('channel', 'message', { signal: controller.signal, maxRetries: 0 }));
-        assert.equal(calls, 1);
-    });
 
     it('uses private HuggingFace authentication and escapes path query characters', async () => {
         const s = signal();

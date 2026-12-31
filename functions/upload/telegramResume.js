@@ -4,7 +4,7 @@ import { fetchPageConfig } from '../utils/sysConfig.js';
 import { TelegramAPI } from '../utils/storage/telegramAPI.js';
 import {
     buildUniqueFileId, checkUploadFormat, createResponse, createUploadResponse, endUpload,
-    getIPAddress, getUploadIp, sanitizeUploadFolder, selectConsistentChannel
+    getUploadIpMetadata, getUploadIp, saveUploadRecord, sanitizeUploadFolder, selectConsistentChannel
 } from './uploadTools.js';
 
 const CHUNK_SIZE = 16 * 1024 * 1024;
@@ -57,14 +57,14 @@ export async function handleTelegramResume(context, action) {
 
             const fileType = resolveFileType(fileName, form.get('originalFileType'));
             const uploadIp = getUploadIp(request);
+            const ipMetadata = await getUploadIpMetadata(uploadIp, context.securityConfig);
             const session = {
                 fileName, fileType, size, fingerprint,
                 totalChunks: Math.ceil(size / CHUNK_SIZE),
                 finalFileId: await buildUniqueFileId(context, fileName, fileType, uploadId.slice(0, 24)),
                 channelName: channel.name,
                 directory: sanitizeUploadFolder(url.searchParams.get('uploadFolder') || ''),
-                uploadIp,
-                uploadAddress: await getIPAddress(env, uploadIp, context.securityConfig),
+                ipMetadata,
                 fileExpiresAt: context.fileExpiresAt,
                 createdAt: Date.now(),
                 expiresAt: Date.now() + TTL * 1000
@@ -159,7 +159,7 @@ export async function handleTelegramResume(context, action) {
             const metadata = {
                 FileName: session.fileName, FileType: session.fileType,
                 FileSize: (session.size / 1024 / 1024).toFixed(2), FileSizeBytes: session.size,
-                UploadIP: session.uploadIp, UploadAddress: session.uploadAddress,
+                ...session.ipMetadata,
                 ListType: 'None', Label: 'None', TimeStamp: session.createdAt, Tags: [],
                 Directory: session.directory ? session.directory + '/' : '',
                 Channel: 'TelegramNew', ChannelName: session.channelName,
@@ -169,8 +169,8 @@ export async function handleTelegramResume(context, action) {
             const manifest = parts.map(part => ({
                 ...part, fileName: session.fileName + '.part' + String(part.index).padStart(3, '0')
             }));
-            await db.put(session.finalFileId, JSON.stringify(manifest), { metadata });
-            context.waitUntil(endUpload(context, session.finalFileId, metadata));
+            const changes = await saveUploadRecord(db, session.finalFileId, metadata, JSON.stringify(manifest));
+            context.waitUntil(endUpload(context, session.finalFileId, metadata, changes));
         }
 
         const src = '/file/' + session.finalFileId;

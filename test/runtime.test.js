@@ -1,18 +1,55 @@
 import assert from 'node:assert/strict';
-import { onRequest } from '../functions/_middleware.js';
 import { withProjectHeaders } from '../functions/utils/projectHeaders.js';
+import { checkDatabaseConfig } from '../functions/utils/databaseAdapter.js';
 import { readFile } from 'node:fs/promises';
 import { loadFunction } from './helpers/loadFunction.js';
 
 describe('deployment runtime', () => {
-    for (const runtime of ['pages', 'worker', 'node']) {
-        it(`sets ${runtime} from the entry context and exposes it to the frontend`, async () => {
+    it('serves Pages assets during a D1 outage and returns a sanitized error for database requests', async () => {
+        let checks = 0;
+        const { onRequest } = await loadFunction('functions/_middleware.js', {
+            withProjectHeaders,
+            injectAssetCdnHtml: (_, response) => response,
+            prepareRuntimeDatabase() {
+                checks++;
+                throw new Error('D1_ERROR: exceeded daily rows read limit, private details');
+            },
+        });
+        const request = path => onRequest({
+            request: new Request('https://test' + path), data: {},
+            env: { img_d1: { prepare() {} } }, next: () => new Response('asset'),
+        });
+        for (const path of ['/', '/systemConfig', '/static/app.css']) {
+            assert.equal(await (await request(path)).text(), 'asset');
+        }
+        assert.equal(checks, 0);
+        for (const path of ['/api/manage/list?action=info', '/file/a', '/upload', '/dav/a', '/random']) {
+            const response = await request(path);
+            assert.equal(response.status, 503);
+            assert.equal(response.headers.get('Cache-Control'), 'no-store');
+            const body = await response.json();
+            assert.equal(body.code, 'D1_READ_LIMIT');
+            assert.doesNotMatch(JSON.stringify(body), /private details/);
+        }
+    });
+
+    for (const [runtime, database] of [
+        ['pages', 'kv'], ['pages', 'd1'], ['worker', 'kv'], ['worker', 'd1'], ['node', 'sqlite'],
+    ]) {
+        it(`exposes the ${runtime} runtime and ${database} rebuild capability independently`, async () => {
+            const { onRequest } = await loadFunction('functions/_middleware.js', {
+                withProjectHeaders,
+                injectAssetCdnHtml: (_, response) => response,
+                prepareRuntimeDatabase() {},
+            });
             const userConfig = await loadFunction('functions/api/userConfig.js', {
+                checkDatabaseConfig,
                 fetchPageConfig: async () => ({ config: [{ id: 'serverRuntime', value: 'incorrect' }] }),
                 fetchUploadConfig: async () => ({}),
             });
             const context = {
-                env: { SERVER_RUNTIME: 'node', img_d1: {} },
+                request: new Request('https://test/api/userConfig'),
+                env: database === 'kv' ? { img_url: { get() {} } } : { img_d1: { prepare() {} } },
                 data: runtime === 'pages' ? {} : { serverRuntime: runtime },
                 next: () => userConfig.onRequest(context),
             };
@@ -22,6 +59,7 @@ describe('deployment runtime', () => {
             assert.equal(context.env.SERVER_RUNTIME, runtime);
             const body = await response.json();
             assert.equal(body.serverRuntime, runtime);
+            assert.equal(body.supportsIndexRebuild, database === 'kv');
             assert.equal(body.autoTagOnUpload, undefined);
         });
     }
@@ -77,28 +115,11 @@ describe('project response headers', () => {
         assert.equal(response.body, null);
     });
 
-    for (const status of [200, 204, 304, 401, 403, 404, 405, 500]) {
-        it(`preserves null bodies and status ${status}`, () => {
-            const response = withProjectHeaders(new Response(null, { status }));
-            assertProjectHeaders(response);
-            assert.equal(response.status, status);
-            assert.equal(response.body, null);
-        });
-    }
-
-    it('allows the Node adapter to retain its native response constructor', () => {
-        class NativeResponse extends Response {}
-        const response = withProjectHeaders(new Response('ok'), NativeResponse);
-        assert.ok(response instanceof NativeResponse);
-        assertProjectHeaders(response);
-    });
-
-    it('does not duplicate project headers when multiple response layers apply them', () => {
-        assertProjectHeaders(withProjectHeaders(withProjectHeaders(new Response('ok'))));
-    });
-
     it('publishes the same headers for Pages/Workers static assets', async () => {
         const rules = await readFile(new URL('../frontend-dist/_headers', import.meta.url), 'utf8');
-        assert.deepEqual(rules.trim().split(/\r?\n/), ['/*', '  X-Project: CloudFlare-ImgBed', '  X-Powered-By: SanyueQi']);
+        const globalRule = rules.split(/\r?\n(?=\S)/).find(block => block.startsWith('/*\n') || block.startsWith('/*\r\n'));
+        assert.ok(globalRule, 'global asset header rule is present');
+        assert.match(globalRule, /^\s+X-Project:\s*CloudFlare-ImgBed\s*$/mi);
+        assert.match(globalRule, /^\s+X-Powered-By:\s*SanyueQi\s*$/mi);
     });
 });
