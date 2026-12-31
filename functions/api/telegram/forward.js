@@ -1,6 +1,6 @@
 import { readForwardConfig, telegramBotId, telegramTokenDigest } from '../../utils/telegramForwardConfig.js';
 import { getDatabase } from '../../utils/databaseAdapter.js';
-import { addFileToIndex } from '../../utils/indexManager.js';
+import { fileSaves } from '../../utils/database/fileChanges.js';
 import { resolveFileExt, resolveFileType } from '../../utils/mimeTypes.js';
 import { fetchUploadConfig } from '../../utils/sysConfig.js';
 import { sanitizeUploadFolder } from '../../upload/uploadTools.js';
@@ -84,8 +84,13 @@ export async function onRequest(context) {
         ListType: 'None', Label: 'None', Tags: [],
         Channel: 'TelegramNew', ChannelName: channelName, TgFileId: media.file_id
     };
-    if (!existing?.metadata?.TgFileId) await db.put(fileId, '', { metadata });
-    const indexed = await addFileToIndex(context, fileId, metadata);
-    if (!indexed.success) return new Response('Unable to index Telegram file', { status: 503 });
+    try {
+        const changes = fileSaves(db);
+        if (!existing?.metadata?.TgFileId) await changes.save(fileId, '', metadata);
+        else changes.repair(fileId, metadata);
+        await changes.flush();
+    } catch {
+        return new Response('Unable to index Telegram file', { status: 503 });
+    }
     return new Response(null, { status: 204 });
 }

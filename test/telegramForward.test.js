@@ -6,7 +6,6 @@ describe('Telegram forwarded media', () => {
         const db = memoryDatabase();
         const { onRequest } = await loadFunction('functions/api/telegram/forward.js', {
             getDatabase: () => db,
-            addFileToIndex: async () => ({ success: true }),
             fetchUploadConfig: async () => ({ telegram: { channels: [{ name: 'test' }] } }),
             sanitizeUploadFolder: value => value
         });
